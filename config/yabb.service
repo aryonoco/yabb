@@ -18,6 +18,11 @@ Description=YABB BTRFS Backup
 Documentation=https://github.com/aryonoco/yabb
 After=local-fs.target
 
+# Wait for the mounts, and do not start without them. After=local-fs.target alone
+# does not cover "nofail" mounts. Set your own paths, best in a drop-in file:
+# /etc/systemd/system/yabb.service.d/paths.conf
+# RequiresMountsFor=/data /backup
+
 # Only run if binary and config exist
 ConditionPathExists=/opt/yabb/yabb
 ConditionPathExists=/etc/yabb.toml
@@ -30,8 +35,9 @@ RemainAfterExit=no
 # Run the backup
 ExecStart=/opt/yabb/yabb run
 
-# Timeouts (allow long backups)
-TimeoutStartSec=3600
+# No start timeout: a large backup can take many hours, and stopping it half way
+# means that the next run starts it all over again
+TimeoutStartSec=infinity
 TimeoutStopSec=120
 
 # -----------------------------------------------------------------------------
@@ -72,8 +78,9 @@ ProtectHostname=yes
 # Privilege Restriction
 # -----------------------------------------------------------------------------
 # Note: NoNewPrivileges is NOT set because BTRFS send/receive may need it
+# Note: RestrictSUIDSGID is NOT set because btrfs receive must recreate files and
+# directories which have the setuid or setgid bit (chmod would fail with EPERM)
 LockPersonality=yes
-RestrictSUIDSGID=yes
 
 # -----------------------------------------------------------------------------
 # Capabilities for complete BTRFS backup/restore
@@ -134,6 +141,5 @@ StandardError=journal
 SyslogIdentifier=yabb
 LogLevelMax=info
 
-
-[Install]
-WantedBy=multi-user.target
+# No [Install] section: yabb.timer starts this service. Enabling the service itself
+# would run a backup at every boot.

@@ -34,6 +34,14 @@ weekly = 4     # Keep 4 weekly snapshots
 monthly = 6    # Keep 6 monthly snapshots
 yearly = 2     # Keep 2 yearly snapshots
 
+# Optional: delete old received snapshots in dst_dir too. Off by default.
+# Keeps the newest snapshot of each of the N most recent periods which have one.
+# Periods left out count as 0.
+# [retention.destination]
+# daily = 7
+# weekly = 4
+# monthly = 6
+
 [options]
 # Minimum free space required (MB)
 min_free_space = 1024

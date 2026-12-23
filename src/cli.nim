@@ -19,6 +19,7 @@ import logging
 import btrfs/[snapshot, operations, storage]
 import chain/[manager, recovery]
 import retention/manager as retentionManager
+import retention/destination
 import utils/[lock, prereq, terminal, functional, progress, shutdown]
 
 const
@@ -388,8 +389,34 @@ proc run*(
 
   let (kept, deleted) = retentionRes.value
   info "Retention applied", kept = kept, deleted = deleted
-  let retentionStats =
+  let sourceStats =
     snapshotStats.withSnapshotsDeleted(deleted).withOperation("retention applied")
+
+  # Destination retention: only reached when this run's backup was verified
+  let retentionStats =
+    if cfg.destinationRetention.isEnabled:
+      let destRes = withSpinner(
+        ctx,
+        "Applying destination retention policy",
+        proc(): YabbResult[tuple[kept, deleted, failed: int]] =
+          applyDestinationRetention(cfg, snapshotRes.value),
+      )
+      if destRes.isErr:
+        warn "Destination retention skipped, nothing deleted", msg = destRes.error.msg
+        sourceStats.withWarning()
+      else:
+        let dest = destRes.value
+        info "Destination retention applied",
+          kept = dest.kept, deleted = dest.deleted, failed = dest.failed
+        let stats = sourceStats.withSnapshotsDeleted(dest.deleted).withOperation(
+            "destination retention applied"
+          )
+        if dest.failed > 0:
+          stats.withWarning()
+        else:
+          stats
+    else:
+      sourceStats
 
   # Step 8: Finalize (includes optional storage optimization)
   advanceProgress(8)
@@ -423,6 +450,7 @@ proc validate*(configPath: string = DefaultConfigPath, json: bool = false): int 
     return cfgResult.error.code.ord
 
   let cfg = cfgResult.value
+  let destPolicy = cfg.destinationRetention
 
   let valResult = validateConfig(cfg)
   if valResult.isErr:
@@ -452,6 +480,14 @@ proc validate*(configPath: string = DefaultConfigPath, json: bool = false): int 
             "monthly": cfg.retention.monthly,
             "yearly": cfg.retention.yearly,
           },
+          "destinationRetention": {
+            "enabled": cfg.destinationRetention.isEnabled,
+            "hourly": destPolicy.hourly,
+            "daily": destPolicy.daily,
+            "weekly": destPolicy.weekly,
+            "monthly": destPolicy.monthly,
+            "yearly": destPolicy.yearly,
+          },
         },
       },
     )
@@ -471,6 +507,16 @@ proc validate*(configPath: string = DefaultConfigPath, json: bool = false): int 
     printKeyValue("Weekly", $cfg.retention.weekly)
     printKeyValue("Monthly", $cfg.retention.monthly)
     printKeyValue("Yearly", $cfg.retention.yearly)
+    printSeparator()
+    printHeader("Destination Retention Policy")
+    if cfg.destinationRetention.isEnabled:
+      printKeyValue("Hourly", $destPolicy.hourly)
+      printKeyValue("Daily", $destPolicy.daily)
+      printKeyValue("Weekly", $destPolicy.weekly)
+      printKeyValue("Monthly", $destPolicy.monthly)
+      printKeyValue("Yearly", $destPolicy.yearly)
+    else:
+      printKeyValue("Status", "off (nothing is deleted)")
 
   ecSuccess.ord
 

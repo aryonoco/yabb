@@ -245,87 +245,115 @@ proc getFilesystemLabel(path: string): Opt[string] =
   else:
     Opt.none(string)
 
+proc discardFailedCopy(destPath: string, dryRun: bool): YabbResult[void] =
+  ## Remove the destination snapshot of a failed transfer.
+  ## It is removed whatever it looks like: a Received UUID alone does not prove
+  ## that the stream was complete. Only call for a path which this run created.
+  if not dirExists(destPath):
+    return ok()
+  deleteSubvolume(destPath, dryRun).isOkOr:
+    return err(
+      btrfsError(
+        "Incomplete copy could not be removed, delete it by hand: " & destPath & " (" &
+          error.msg & ")"
+      )
+    )
+  warn "Removed incomplete destination snapshot", path = destPath
+  ok()
+
 type SnapshotDecision = object ## Immutable snapshot planning result
   parentSnapshot: Opt[string]
   doFullSnapshot: bool
   tempCompareSnapshot: string # Path to temp snapshot for cleanup (empty if none)
   noChangesDetected: bool
 
-# Forward declaration - defined after listSnapshots
-proc findLatestValidSnapshot*(snapshotDir: string): YabbResult[Opt[string]]
+# Forward declarations - defined after createBackupSnapshot
+proc listSnapshots*(snapshotDir: string): YabbResult[seq[Snapshot]]
+
+proc findUsableParent*(
+    config: YabbConfig, snapshotDir: string
+): YabbResult[Opt[string]] =
+  ## Find the parent for an incremental send: the tracked snapshot if it is usable,
+  ## else the newest usable one. Usable means it verifies, and dstDir holds a
+  ## complete copy of it (btrfs receive needs that copy).
+  ##
+  ## Returns none only when neither side holds an earlier backup, so a full send is
+  ## never chosen silently: it may take days, or not fit on the destination.
+  let snapshots = listSnapshots(snapshotDir).valueOr:
+    return err(error)
+  let destSnapshots = listSnapshots($config.dstDir).valueOr:
+    return err(error)
+
+  let newestFirst = snapshots
+    .sorted(
+      proc(a, b: Snapshot): int {.raises: [].} =
+        cmp(b.timestamp, a.timestamp)
+    )
+    .mapIt(it.path)
+  let tracked = getLastSnapshot()
+  let candidates =
+    if tracked.isSome:
+      @[tracked.get] & newestFirst.filterIt(it != tracked.get)
+    else:
+      newestFirst
+
+  let parent = candidates.findFirst(
+    block:
+      let copied = isReceivedCopy(it, $config.dstDir / extractFilename(it))
+      let usable = copied.isOk and copied.value and verifySnapshot(it, config).isOk
+      if not usable:
+        warn "Snapshot cannot be used as parent", path = it
+      usable
+  )
+  if parent.isSome:
+    ok(Opt.some(parent.get))
+  elif candidates.len == 0 and destSnapshots.len == 0:
+    ok(Opt.none(string))
+  else:
+    err(
+      btrfsError(
+        "Earlier backups exist, but none can be used as parent. " &
+          "Refusing to start a full backup unasked; use --forceFull if you want one."
+      )
+    )
 
 proc determineSnapshotDecision(
     config: YabbConfig, srcDir: string, snapshotDir: string
-): SnapshotDecision =
+): YabbResult[SnapshotDecision] =
   ## Determine snapshot strategy based on previous snapshot and change detection
   ## Returns an immutable decision object with all necessary information
+  ## Fails, rather than falling back to a full send, if the comparison fails
+  let fullDecision = SnapshotDecision(
+    parentSnapshot: Opt.none(string),
+    doFullSnapshot: true,
+    tempCompareSnapshot: "",
+    noChangesDetected: false,
+  )
 
   # If forcing full snapshot, skip all change detection
   if config.forceFull:
-    return SnapshotDecision(
-      parentSnapshot: Opt.none(string),
-      doFullSnapshot: true,
-      tempCompareSnapshot: "",
-      noChangesDetected: false,
-    )
+    return ok(fullDecision)
 
-  # Try to find parent snapshot - first from tracking file, then by scanning directory
-  var parentCandidate = getLastSnapshot()
+  let parent = findUsableParent(config, snapshotDir).valueOr:
+    return err(error)
+  if parent.isNone:
+    return ok(fullDecision)
 
-  # Fallback: If tracking file is missing/invalid, scan directory for valid snapshot
-  if parentCandidate.isNone:
-    debug "Last snapshot tracking file invalid, scanning directory for valid snapshots"
-    let scanRes = findLatestValidSnapshot(snapshotDir)
-    if scanRes.isOk and scanRes.value.isSome:
-      info "Found valid snapshot by directory scan", path = scanRes.value.get
-      parentCandidate = scanRes.value
-
-  if parentCandidate.isNone:
-    return SnapshotDecision(
-      parentSnapshot: Opt.none(string),
-      doFullSnapshot: true,
-      tempCompareSnapshot: "",
-      noChangesDetected: false,
-    )
-
-  # Verify candidate snapshot is valid
-  let verifyRes = verifySnapshot(parentCandidate.get, config)
-  if verifyRes.isErr:
-    warn "Snapshot verification failed, trying directory scan fallback",
-      path = parentCandidate.get
-
-    # Fallback: Try to find another valid snapshot by scanning
-    let scanRes = findLatestValidSnapshot(snapshotDir)
-    if scanRes.isOk and scanRes.value.isSome and scanRes.value.get != parentCandidate.get:
-      # Found a different snapshot - verify it
-      let altVerifyRes = verifySnapshot(scanRes.value.get, config)
-      if altVerifyRes.isOk:
-        info "Using alternative valid snapshot from directory scan",
-          path = scanRes.value.get
-        parentCandidate = scanRes.value
-      else:
-        warn "No valid parent snapshot found, proceeding with full snapshot"
-        return SnapshotDecision(
-          parentSnapshot: Opt.none(string),
-          doFullSnapshot: true,
-          tempCompareSnapshot: "",
-          noChangesDetected: false,
-        )
-    else:
-      warn "No alternative valid snapshot found, proceeding with full snapshot"
-      return SnapshotDecision(
-        parentSnapshot: Opt.none(string),
-        doFullSnapshot: true,
+  # A dry run creates no comparison snapshot, so assume there are changes
+  if config.dryRun:
+    return ok(
+      SnapshotDecision(
+        parentSnapshot: parent,
+        doFullSnapshot: false,
         tempCompareSnapshot: "",
         noChangesDetected: false,
       )
-
-  # At this point, parentCandidate is verified and valid
-  let lastSnapshot = parentCandidate
+    )
 
   # Create temporary readonly snapshot for comparison
   let tempPath = snapshotDir / (TempComparePrefix & "." & $getpid())
-  let tempSnapRes = retry(
+
+  retry(
     config.retryCount,
     config.retryDelay,
     proc(): YabbResult[void] {.raises: [].} =
@@ -333,41 +361,22 @@ proc determineSnapshotDecision(
         srcDir, tempPath, readonly = true, dryRun = config.dryRun
       ),
     "Creating temp snapshot for change detection",
-  )
-
-  if tempSnapRes.isErr:
-    warn "Failed to create temp snapshot for comparison, proceeding with full snapshot"
-    return SnapshotDecision(
-      parentSnapshot: Opt.none(string),
-      doFullSnapshot: true,
-      tempCompareSnapshot: "",
-      noChangesDetected: false,
-    )
+  ).isOkOr:
+    return err(error)
 
   # Check for changes using readonly temp snapshot
-  let changesRes = detectChanges(lastSnapshot.get, tempPath, config)
-  if changesRes.isErr and changesRes.error.code == ecNoChanges:
-    return SnapshotDecision(
-      parentSnapshot: Opt.none(string),
-      doFullSnapshot: true,
-      tempCompareSnapshot: tempPath,
-      noChangesDetected: true,
-    )
+  let changesRes = detectChanges(parent.get, tempPath, config)
+  if changesRes.isErr and changesRes.error.code != ecNoChanges:
+    discard deleteSubvolume(tempPath, config.dryRun)
+    return err(changesRes.error)
 
-  if changesRes.isOk:
-    return SnapshotDecision(
-      parentSnapshot: lastSnapshot,
+  ok(
+    SnapshotDecision(
+      parentSnapshot: parent,
       doFullSnapshot: false,
       tempCompareSnapshot: tempPath,
-      noChangesDetected: false,
+      noChangesDetected: changesRes.isErr,
     )
-
-  # Change detection failed for another reason - proceed with full
-  SnapshotDecision(
-    parentSnapshot: Opt.none(string),
-    doFullSnapshot: true,
-    tempCompareSnapshot: tempPath,
-    noChangesDetected: false,
   )
 
 proc createBackupSnapshot*(
@@ -383,7 +392,8 @@ proc createBackupSnapshot*(
     return err(error)
 
   # Determine snapshot strategy - all decisions made upfront (immutable)
-  let decision = determineSnapshotDecision(config, srcDir, snapshotDir)
+  let decision = determineSnapshotDecision(config, srcDir, snapshotDir).valueOr:
+    return err(error)
 
   # Cleanup temp snapshot when done
   defer:
@@ -398,6 +408,11 @@ proc createBackupSnapshot*(
   # Use immutable references from decision
   let parentSnapshot = decision.parentSnapshot
   let doFullSnapshot = decision.doFullSnapshot
+
+  # The failure path deletes destPath, so it must not hold an older backup
+  let destPath = $config.dstDir / snapshotName
+  if dirExists(destPath):
+    return err(btrfsError("Destination snapshot already exists: " & destPath))
 
   # Create writable snapshot first (need to set xattrs before making readonly)
   let createRes = retry(
@@ -501,18 +516,16 @@ proc createBackupSnapshot*(
     info "Performing full snapshot send"
 
   # Stream btrfs send | pv | btrfs receive (no temp files)
-  let destPath = $config.dstDir / snapshotName
   let streamRes = retry(
     config.retryCount,
     config.retryDelay,
     proc(): YabbResult[void] {.raises: [].} =
-      # Clean up partial destination snapshot from previous failed attempt
-      if dirExists(destPath):
-        let isOrphan = isOrphanedDestSnapshot(destPath)
-        if isOrphan.isOk and isOrphan.value:
-          debug "Cleaning up partial destination snapshot before retry", path = destPath
-          discard deleteSubvolume(destPath, config.dryRun)
-      runBtrfsSendReceive(sendArgs, $config.dstDir, config.dryRun),
+      let sent = runBtrfsSendReceive(sendArgs, $config.dstDir, config.dryRun)
+      if sent.isErr:
+        # Nothing of a failed attempt may stay behind looking like a backup
+        discardFailedCopy(destPath, config.dryRun).isOkOr:
+          return err(btrfsError(sent.error.msg & ". " & error.msg))
+      sent,
     "Streaming snapshot to destination",
   )
   if streamRes.isErr:
@@ -525,7 +538,7 @@ proc createBackupSnapshot*(
       return err(
         btrfsError(
           "Incremental send failed. Parent may be corrupted. " &
-            "Use --force-full for full backup. Error: " & streamRes.error.msg
+            "Use --forceFull for full backup. Error: " & streamRes.error.msg
         )
       )
     return err(streamRes.error)
@@ -542,9 +555,25 @@ proc createBackupSnapshot*(
 
   # Verify the destination snapshot (btrfs send preserves xattrs)
   let destVerifyRes = verifySnapshot(destPath, config)
-  if destVerifyRes.isErr:
+  let copyRes =
+    if config.dryRun:
+      YabbResult[bool].ok(true)
+    else:
+      isReceivedCopy(snapshotPath, destPath)
+  if destVerifyRes.isErr or not copyRes.valueOr(false):
+    let reason =
+      if destVerifyRes.isErr:
+        destVerifyRes.error.msg
+      else:
+        "it is not a complete copy of " & snapshotPath
+    # Remove both sides, so that neither is taken for a backup or used as parent
+    discard deleteSubvolume(snapshotPath, config.dryRun)
+    let removed = discardFailedCopy(destPath, config.dryRun)
     return err(
-      btrfsError("Destination snapshot verification failed: " & destVerifyRes.error.msg)
+      btrfsError(
+        "Destination snapshot verification failed: " & reason &
+          (if removed.isErr: ". " & removed.error.msg else: "")
+      )
     )
 
   # Update last snapshot tracking
@@ -593,7 +622,7 @@ proc listSnapshots*(snapshotDir: string): YabbResult[seq[Snapshot]] =
 
   let entries =
     try:
-      toSeq(walkDir(snapshotDir))
+      toSeq(walkDir(snapshotDir, checkDir = true))
     except OSError as e:
       return err(btrfsError("Failed to list snapshots: " & e.msg))
 
@@ -605,31 +634,5 @@ proc listSnapshots*(snapshotDir: string): YabbResult[seq[Snapshot]] =
     .mapIt(it.get)
 
   ok(snapshots)
-
-proc findLatestValidSnapshot*(snapshotDir: string): YabbResult[Opt[string]] =
-  ## Find the most recent valid snapshot for incremental backup
-  ## Scans the snapshot directory for snapshots with valid metadata
-  let snapshots = listSnapshots(snapshotDir).valueOr:
-    return err(error)
-
-  if snapshots.len == 0:
-    return ok(Opt.none(string))
-
-  # Sort by timestamp descending (newest first) - immutable sorted copy
-  let sorted = snapshots.sorted(
-    proc(a, b: Snapshot): int {.raises: [].} =
-      cmp(b.timestamp, a.timestamp)
-  )
-
-  # Find first snapshot with valid metadata
-  let found = sorted.findFirst(
-    block:
-      let hasMeta = hasRequiredProperties(it.path)
-      hasMeta.isOk and hasMeta.value
-  )
-  if found.isSome:
-    ok(Opt.some(found.get.path))
-  else:
-    ok(Opt.none(string))
 
 {.pop.}

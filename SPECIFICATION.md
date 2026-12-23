@@ -191,6 +191,8 @@ Represents a discovered snapshot on the filesystem.
 
 A value of 0 disables that retention tier.
 
+The optional `[retention.destination]` table holds a second policy of the same shape for the received snapshots in dstDir (Section 6.8). There every count defaults to 0, and the feature is off if the table is absent or all counts are 0.
+
 ### 3.6 Optimisation Config
 
 | Field | Type | Default | Constraint |
@@ -217,6 +219,7 @@ The complete configuration record, constructed from TOML file plus CLI overrides
 | compression | CompressionLevel | |
 | compress | Boolean | Whether to pass `--compressed-data` to `btrfs send` (default: true) |
 | retention | RetentionPolicy | |
+| destinationRetention | RetentionPolicy | All zero (the default): nothing is deleted in dstDir |
 | optimization | OptimisationConfig | |
 | chain | ChainConfig | |
 | debug | Boolean | CLI flag |
@@ -393,6 +396,11 @@ daily = 7
 weekly = 4
 monthly = 6
 yearly = 2
+
+[retention.destination]     # Optional; unknown keys and invalid values are errors
+daily = 7
+weekly = 4
+monthly = 6
 
 [options]
 min_free_space = 1024       # Megabytes
@@ -667,6 +675,17 @@ S3 loses to S2 (both in January, S2 is more recent). S5 and S6 lose to S4 (all i
 > - The selection algorithm is deterministic given the same inputs.
 > - All times are UTC. The programme does not consider local time zones.
 
+### 6.8 Destination Retention
+
+Off unless `[retention.destination]` is configured. Runs only after a backup which was sent and verified in the same run.
+
+1. Candidates are subvolumes directly in dstDir which match the snapshot name format, are read-only and have a Received UUID. Anything else is never touched.
+2. For each tier, keep the newest snapshot in each of the N most recent periods **which contain one**. This differs from Section 6.4, which checks fixed calendar windows before the reference time: here, gaps between backups do not use up a place.
+3. Also always keep the newest snapshot, the one just made, and every one whose Received UUID matches a snapshot still in the snapshot directory (a possible incremental parent).
+4. Delete the rest and log each deletion. In dry-run mode, only log.
+
+If anything is doubtful (a listing or `btrfs subvolume show` fails, there are no source snapshots, or the new backup is not in the list), nothing is deleted and a warning is logged.
+
 ---
 
 ## 7. Snapshot Naming and Metadata
@@ -840,6 +859,7 @@ All external commands executed via `runCommand()`:
   ```
   btrfs send <sendArgs...> | pv -pterb | btrfs receive <destDir>
   ```
+  - Each stage reports its own exit status, because a shell pipeline returns only that of its last stage and not every `/bin/sh` has `pipefail`. Exit code 64 + a bit per failed stage (1 send, 2 pv, 4 receive)
   - `pv` flags: `-p` (progress), `-t` (timer), `-e` (ETA), `-r` (rate), `-b` (bytes transferred)
   - Executed via `execShellCmd()` (required for shell pipe syntax). **No timeout is enforced** — the pipe runs until completion. Graceful termination relies on the signal handling mechanism (Section 13.3), though note that signals may not propagate to the child shell process.
   - No temporary files — true streaming
@@ -903,6 +923,8 @@ Execute the snapshot decision and creation logic (Section 9.2 and 9.3). If the r
 **Step 7 — Apply retention:**
 Run the retention algorithm (Section 6) on the snapshot directory.
 
+If `[retention.destination]` is configured, then apply destination retention (Section 6.8). Failure is non-fatal and is logged as a warning.
+
 **Step 8 — Finalise:**
 If auto-optimisation is enabled and the retention step deleted any snapshots, run storage optimisation (Section 12). This is non-fatal.
 
@@ -915,19 +937,17 @@ This determines whether to create a full or incremental snapshot.
 1. If `forceFull` is true: **full snapshot** — skip all change detection.
 2. Otherwise, find a parent snapshot candidate:
    a. Read `/var/run/yabb_last_snapshot` (the tracking file)
-   b. If the tracking file is missing or the referenced path doesn't exist, scan the snapshot directory for the most recent snapshot that has all 7 required metadata properties
-   c. If no candidate found: **full snapshot**
-3. Verify the candidate snapshot (Section 7.3, 7 checks)
-4. If verification fails:
-   a. Scan the snapshot directory for an alternative valid snapshot
-   b. If found and verified: use that as the parent
-   c. If not found: **full snapshot**
+   b. Then try the snapshots in the snapshot directory, newest first
+3. A candidate is usable if it verifies (Section 7.3, 7 checks) and dstDir holds a read-only snapshot of the same name whose Received UUID matches it
+4. If no candidate is usable:
+   a. If neither the snapshot directory nor dstDir holds any earlier backup: **full snapshot**
+   b. Otherwise: **fail**, and tell the user to use `--forceFull` if a full backup is wanted
 5. Create a temporary read-only snapshot of the source for change detection
 6. Run stream-based change detection between the parent and the temporary snapshot
 7. Based on result:
    - No changes detected: return NoChanges (exit code 1) — **do not create a snapshot**
    - Changes detected: **incremental snapshot** using the verified parent
-   - Detection failed: **full snapshot** (log warning)
+   - Detection failed: **fail** the backup
 8. Clean up the temporary snapshot (always, even on failure)
 
 ### 9.3 Snapshot Creation
@@ -943,12 +963,13 @@ Once the decision is made (full or incremental, with or without parent):
    - For incremental: `[--compressed-data] -c <parent> -p <parent> <snapshotPath>`
    - `--compressed-data` is included only if `config.compress` is true
 6. **Stream send/receive:** `btrfs send <args> | pv -pterb | btrfs receive <destDir>`
-   - Before retrying, check if a partial destination snapshot exists and clean it up
+   - The transfer fails if **any** of the three stages fails
+   - After every failed attempt, delete the destination snapshot which it made, even if it has a Received UUID
 7. **On send failure:**
    - Delete the source snapshot to prevent chain corruption
    - **Never silently fall back** from incremental to full — return an error telling the user to use `--forceFull`
 8. **Update chain length** on all snapshots in the directory (Section 8.3)
-9. **Verify** both the source and destination snapshots (Section 7.3)
+9. **Verify** both the source and destination snapshots (Section 7.3), and that the destination's Received UUID matches the source. If the destination fails, delete both snapshots
 10. **Update the tracking file** (`/var/run/yabb_last_snapshot`) with the new snapshot path
 
 > **Invariants:**
@@ -1611,6 +1632,8 @@ max_length = 10
 Description=YABB BTRFS Backup
 Documentation=https://github.com/aryonoco/yabb
 After=local-fs.target
+# Set your own paths: wait for the mounts, and do not start without them
+# RequiresMountsFor=/data /backup
 
 # Only run if binary and config exist
 ConditionPathExists=/opt/yabb/yabb
@@ -1625,7 +1648,7 @@ RemainAfterExit=no
 ExecStart=/opt/yabb/yabb run
 
 # Timeouts (allow long backups)
-TimeoutStartSec=3600
+TimeoutStartSec=infinity
 TimeoutStopSec=120
 
 # Resource Priority (low impact on system)
@@ -1649,7 +1672,7 @@ ProtectHostname=yes
 
 # Privilege Restriction
 LockPersonality=yes
-RestrictSUIDSGID=yes
+# RestrictSUIDSGID is NOT set: btrfs receive must recreate setuid/setgid modes
 
 # Capabilities for complete BTRFS backup/restore
 CapabilityBoundingSet=CAP_SYS_ADMIN CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FOWNER CAP_FSETID CAP_CHOWN CAP_MKNOD CAP_SETFCAP CAP_LINUX_IMMUTABLE CAP_MAC_ADMIN
@@ -1686,9 +1709,7 @@ StandardError=journal
 SyslogIdentifier=yabb
 LogLevelMax=info
 
-
-[Install]
-WantedBy=multi-user.target
+# No [Install] section: only yabb.timer starts this service
 ```
 
 ---

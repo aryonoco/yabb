@@ -52,7 +52,6 @@ because the tools above aren't good.
 ```bash
 curl -fsSL --proto '=https' --tlsv1.2 https://raw.githubusercontent.com/aryonoco/yabb/main/scripts/setup-yabb.sh | sudo bash
 # Edit /etc/yabb.toml
-sudo systemctl enable yabb.service
 sudo systemctl enable yabb.timer
 sudo systemctl start yabb.timer
 ```
@@ -97,14 +96,22 @@ weekly = 4
 monthly = 6
 yearly = 2
 
+# Optional: also delete old backups in dst_dir (off if this table is absent)
+[retention.destination]
+daily = 7
+weekly = 4
+monthly = 6
+
 [chain]
-max_length = 10  # Force full snapshot after this many incrementals
+max_length = 10  # Force full snapshot when snapshot_dir holds this many
 
 [options]
 min_free_space = 1024  # MB
 ```
 
 All three paths must be on BTRFS.
+
+Destination retention keeps the newest backup in each of the last 7 days *that have one*, and likewise for weeks and months, so gaps between backups don't cost you old ones. It only runs after a verified backup, and never deletes the newest backup or one whose source snapshot still exists.
 
 ## Usage
 
@@ -138,7 +145,6 @@ The installer automatically installs these to `/etc/systemd/system/`.
 
 ```bash
 sudo systemctl daemon-reload
-sudo systemctl enable yabb.service
 sudo systemctl enable yabb.timer
 # Enable daily backups
 sudo systemctl start yabb.timer

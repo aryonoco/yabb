@@ -134,6 +134,37 @@ proc resolveConfigPath*(path: string = DefaultConfigPath): string =
   # Return default path for error reporting (will fail in loadConfig)
   DefaultConfigPath
 
+proc parseDestinationRetention*(ret: TomlValueRef): YabbResult[RetentionPolicy] =
+  ## Parse the optional [retention.destination] table.
+  ## Absent, or all counts zero: destination retention is off.
+  ## Strict on purpose: a typo here could otherwise delete backups, so unknown
+  ## keys and values which are not non-negative integers are errors.
+  const allowedKeys = ["hourly", "daily", "weekly", "monthly", "yearly"]
+
+  let dest = ret.getOrDefault("destination")
+  if dest.isNil:
+    return ok(RetentionPolicy())
+  if dest.kind != TomlValueKind.Table:
+    return err(configError("retention.destination must be a table"))
+
+  for key, value in dest.getTable().pairs:
+    if key notin allowedKeys:
+      return err(configError("Unknown key in [retention.destination]: " & key))
+    if value.kind != TomlValueKind.Int or value.getInt() < 0:
+      return err(
+        configError("retention.destination." & key & " must be a non-negative integer")
+      )
+
+  ok(
+    RetentionPolicy(
+      hourly: dest.getOrDefault("hourly").getInt(0),
+      daily: dest.getOrDefault("daily").getInt(0),
+      weekly: dest.getOrDefault("weekly").getInt(0),
+      monthly: dest.getOrDefault("monthly").getInt(0),
+      yearly: dest.getOrDefault("yearly").getInt(0),
+    )
+  )
+
 proc loadConfig*(path: string = DefaultConfigPath): YabbResult[YabbConfig] =
   let resolvedPath = resolveConfigPath(path)
 
@@ -189,6 +220,8 @@ proc loadConfig*(path: string = DefaultConfigPath): YabbResult[YabbConfig] =
     return err(error)
 
   let ret = toml.getOrDefault("retention")
+  let destinationRetention = parseDestinationRetention(ret).valueOr:
+    return err(error)
   let opts = toml.getOrDefault("options")
   let optim = toml.getOrDefault("optimization")
   let chainCfg = toml.getOrDefault("chain")
@@ -206,6 +239,7 @@ proc loadConfig*(path: string = DefaultConfigPath): YabbResult[YabbConfig] =
       monthly: ret.getOrDefault("monthly").getInt(DefaultRetentionMonthly),
       yearly: ret.getOrDefault("yearly").getInt(DefaultRetentionYearly),
     ),
+    destinationRetention: destinationRetention,
     optimization: OptimizationConfig(
       enabled: optim.getOrDefault("enabled").getBool(DefaultAutoOptimize),
       # Clamp to Percentage range (0-100) to handle out-of-range config values gracefully
@@ -256,6 +290,7 @@ func withOverrides*(cfg: YabbConfig, debug, dryRun, forceFull: bool): YabbConfig
     compression: cfg.compression,
     compress: cfg.compress,
     retention: cfg.retention,
+    destinationRetention: cfg.destinationRetention,
     optimization: cfg.optimization,
     chain: cfg.chain,
     debug: debug,

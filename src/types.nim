@@ -117,6 +117,8 @@ type
     compression*: CompressionLevel
     compress*: bool # Whether to use --compressed-data on btrfs send (default: true)
     retention*: RetentionPolicy
+    destinationRetention*: RetentionPolicy
+      ## Separate policy for received snapshots in dstDir (all zero = never delete there)
     optimization*: OptimizationConfig
     chain*: ChainConfig
     debug*: bool
@@ -185,6 +187,10 @@ type
       discard
 
 {.push raises: [].}
+
+func isEnabled*(policy: RetentionPolicy): bool =
+  ## A policy with only zero counts is switched off
+  policy != RetentionPolicy()
 
 # ExecutionStats functional operations
 func initStats*(startTime: float = 0.0): ExecutionStats =

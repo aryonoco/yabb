@@ -19,5 +19,7 @@ import test_retention
 import test_types
 import test_btrfs
 import test_shutdown
+import test_destination
+import test_process
 
 echo "Running YABB test suite..."

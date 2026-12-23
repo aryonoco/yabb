@@ -292,13 +292,19 @@ Create a drop-in file to configure these:
 
 Add your paths (adjust to match your /etc/yabb.toml):
 
+   [Unit]
+   RequiresMountsFor=/data /backup /snapshots
+
    [Service]
    ReadWritePaths=/data /backup /snapshots
 
-Then reload and restart:
+RequiresMountsFor makes the backup wait for these mounts, and not start
+without them. Enable only the timer, not yabb.service itself, or a backup
+will run at every boot.
+
+Then reload:
 
    sudo systemctl daemon-reload
-   sudo systemctl restart yabb.service
 
 
 CHECKING STATUS

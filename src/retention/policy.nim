@@ -103,4 +103,13 @@ proc getPeriodKey*(period: RetentionPeriod, timestamp: DateTime): string =
   of rpYearly:
     $timestamp.year
 
+proc getRetentionKey*(period: RetentionPeriod, timestamp: DateTime): string =
+  ## Key of the calendar period (UTC) which holds the timestamp.
+  ## Weeks are named by their Monday, so a week across New Year stays one week.
+  case period
+  of rpWeekly:
+    getPeriodBoundaries(rpWeekly, 0, timestamp).start.format("yyyy-MM-dd")
+  of rpHourly, rpDaily, rpMonthly, rpYearly:
+    getPeriodKey(period, timestamp)
+
 {.pop.}

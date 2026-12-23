@@ -19,6 +19,7 @@ import ../errors
 const
   DefaultTimeout* = 120_000 ## 2 minutes - general commands
   LongOperationTimeout* = 600_000_000 ## About a week- btrfs send/receive, scrub, balance
+  PipelineFailureBase* = 64 ## Exit code offset for failed send/receive stages
 
 type CommandResult* = object
   exitCode*: int
@@ -109,7 +110,7 @@ proc runBtrfsReceiveFromFile*(
 
   ok()
 
-proc quoteShellArg(s: string): string =
+func quoteShellArg(s: string): string =
   ## Quote a string for safe use in shell commands
   ## Wraps in single quotes and escapes any single quotes within
   if s.len == 0:
@@ -122,6 +123,35 @@ proc quoteShellArg(s: string): string =
       result.add(c)
   result.add("'")
 
+func buildSendReceiveCommand*(sendArgs: openArray[string], destDir: string): string =
+  ## Build `btrfs send | pv | btrfs receive` so that a failure of ANY stage is seen.
+  ##
+  ## A shell pipeline returns only its last stage's status, so a failed send would
+  ## go unseen unless btrfs receive notices it too. `pipefail` is not available in
+  ## every /bin/sh, so each stage writes its own status to fd 3 instead.
+  ## Exit code: 0 if all succeeded, else PipelineFailureBase + failed-stage bits.
+  ## A stage which reports nothing (e.g. killed subshell) counts as failed.
+  let sendCmd = "btrfs send " & sendArgs.mapIt(quoteShellArg(it)).join(" ")
+  let recvCmd = "btrfs receive " & quoteShellArg(destDir)
+
+  # pv shows progress: -p bar, -t timer, -e ETA, -r rate, -b bytes
+  "{ st=$( { { " & sendCmd & " 3>&-; echo \"s$?.\" >&3; } | " &
+    "{ pv -pterb 3>&-; echo \"p$?.\" >&3; } | " & "{ " & recvCmd &
+    " >&4 3>&-; echo \"r$?.\" >&3; }; } 3>&1 ); } 4>&1; " & "rc=0; " &
+    "case \"$st\" in *s0.*) ;; *) rc=$((rc+1)) ;; esac; " &
+    "case \"$st\" in *p0.*) ;; *) rc=$((rc+2)) ;; esac; " &
+    "case \"$st\" in *r0.*) ;; *) rc=$((rc+4)) ;; esac; " & "[ $rc -eq 0 ] || exit $((" &
+    $PipelineFailureBase & "+rc))"
+
+func describePipelineFailure*(exitCode: int): string =
+  ## Name the stages which failed, from buildSendReceiveCommand's exit code
+  let bits = exitCode - PipelineFailureBase
+  if bits < 1 or bits > 7:
+    return "btrfs send|receive failed with exit code " & $exitCode
+  let stages = [(1, "btrfs send"), (2, "pv"), (4, "btrfs receive")]
+  "Backup stream failed in: " &
+    stages.filterIt((bits and it[0]) != 0).mapIt(it[1]).join(", ")
+
 proc runBtrfsSendReceive*(
     sendArgs: openArray[string], destDir: string, dryRun: bool = false
 ): YabbResult[void] =
@@ -129,18 +159,13 @@ proc runBtrfsSendReceive*(
   ## Uses: btrfs send [args] | pv -pterb | btrfs receive [destDir]
   ##
   ## This is the PRIMARY method for backups - no temp files, true streaming.
-  ## Progress is displayed via pv (pipe viewer).
+  ## Progress is displayed via pv (pipe viewer). Fails if any stage fails.
   if dryRun:
     debug "DRY_RUN: Would stream btrfs send | pv | btrfs receive",
       sendArgs = $sendArgs, destDir = destDir
     return ok()
 
-  # Build shell command with proper escaping
-  let sendCmd = "btrfs send " & sendArgs.mapIt(quoteShellArg(it)).join(" ")
-  let recvCmd = "btrfs receive " & quoteShellArg(destDir)
-
-  # Use pv for progress: -p progress bar, -t timer, -e ETA, -r rate, -b bytes
-  let fullCmd = sendCmd & " | pv -pterb | " & recvCmd
+  let fullCmd = buildSendReceiveCommand(sendArgs, destDir)
 
   info "Starting streaming backup", dest = destDir
   debug "Running shell command", cmd = fullCmd
@@ -149,10 +174,38 @@ proc runBtrfsSendReceive*(
   try:
     let exitCode = execShellCmd(fullCmd)
     if exitCode != 0:
-      return err(btrfsError("btrfs send|receive failed with exit code " & $exitCode))
+      return err(btrfsError(describePipelineFailure(exitCode)))
     ok()
   except OSError as e:
     err(btrfsError("Failed to execute streaming backup: " & e.msg))
+
+func parseStreamCheck*(output: string, maxBytes, threshold: int): YabbResult[bool] =
+  ## Interpret "s<send status>" and "n<byte count>" from the change detection command.
+  ## If head took its fill, send was cut off on purpose and its status means nothing.
+  ## Otherwise send ran to its end, so a failure means the comparison is unknown.
+  func field(label: char): int =
+    let found = output.splitWhitespace().filterIt(it.len > 1 and it[0] == label)
+    try:
+      if found.len == 1:
+        parseInt(found[0][1 ..^ 1])
+      else:
+        -1
+    except ValueError:
+      -1
+
+  let status = field('s')
+  let bytes = field('n')
+
+  if bytes < 0:
+    err(btrfsError("Failed to parse change detection output"))
+  elif bytes >= maxBytes:
+    ok(true)
+  elif status != 0:
+    err(
+      btrfsError("btrfs send failed while checking for changes (exit " & $status & ")")
+    )
+  else:
+    ok(bytes >= threshold)
 
 proc checkSendStreamHasContent*(
     parentSnapshot: string, currentSnapshot: string, dryRun: bool = false
@@ -175,10 +228,11 @@ proc checkSendStreamHasContent*(
     StreamCheckBytes = 512
     NoChangesThreshold = 300
 
+  # Prints "s<send status>" and "n<byte count>", in either order
   let shellCmd =
-    "btrfs send --quiet -p " & quoteShellArg(parentSnapshot) & " " &
-    quoteShellArg(currentSnapshot) & " 2>/dev/null | head -c " & $StreamCheckBytes &
-    " | wc -c"
+    "{ { btrfs send --quiet -p " & quoteShellArg(parentSnapshot) & " " &
+    quoteShellArg(currentSnapshot) & " 2>/dev/null 3>&-; echo \"s$?\" >&3; } | head -c " &
+    $StreamCheckBytes & " | echo \"n$(wc -c)\"; } 3>&1"
 
   debug "Checking for changes (streaming)",
     parent = parentSnapshot, current = currentSnapshot
@@ -186,17 +240,7 @@ proc checkSendStreamHasContent*(
   try:
     # Must run through shell for pipe/redirection support
     let output = execProcess("/bin/sh", args = ["-c", shellCmd], options = {poUsePath})
-    let byteCount =
-      try:
-        parseInt(output.strip())
-      except ValueError:
-        -1
-
-    if byteCount < 0:
-      return err(btrfsError("Failed to parse change detection output"))
-
-    # Return whether changes were detected (immutable expression)
-    ok(byteCount >= NoChangesThreshold)
+    parseStreamCheck(output, StreamCheckBytes, NoChangesThreshold)
   except OSError as e:
     err(btrfsError("Change detection failed: " & e.msg))
   except IOError as e:

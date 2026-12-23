@@ -171,6 +171,55 @@ proc getProperty*(path, property: string): YabbResult[string] =
     else:
       err(btrfsError("Invalid property format for " & property))
 
+type SubvolumeInfo* = object ## Identity of a subvolume, from `btrfs subvolume show`
+  uuid*: Opt[string]
+  receivedUuid*: Opt[string]
+  readonly*: bool
+
+func parseSubvolumeInfo*(output: string): SubvolumeInfo =
+  ## Parse UUID, Received UUID and the read-only flag
+  func field(label: string): Opt[string] =
+    for line in output.splitLines():
+      let trimmed = line.strip()
+      if trimmed.startsWith(label):
+        let value = trimmed[label.len ..^ 1].strip()
+        return
+          if value.len > 0 and value != "-":
+            Opt.some(value)
+          else:
+            Opt.none(string)
+    Opt.none(string)
+
+  SubvolumeInfo(
+    uuid: field("UUID:"),
+    receivedUuid: field("Received UUID:"),
+    readonly: "readonly" in field("Flags:").valueOr(""),
+  )
+
+func sendIdentity*(info: SubvolumeInfo): Opt[string] =
+  ## UUID which a copy made by send/receive carries as its Received UUID
+  if info.receivedUuid.isSome: info.receivedUuid else: info.uuid
+
+proc getSubvolumeInfo*(path: string): YabbResult[SubvolumeInfo] =
+  ## Read the identity of a btrfs subvolume
+  let res = runBtrfs(["subvolume", "show", path])
+  if res.isErr:
+    return err(res.error)
+  if res.value.exitCode != 0:
+    return err(btrfsError("Not a valid btrfs subvolume: " & path))
+  ok(parseSubvolumeInfo(res.value.output))
+
+proc isReceivedCopy*(sourcePath, destPath: string): YabbResult[bool] =
+  ## Check that destPath is a complete, read-only received copy of sourcePath
+  let source = getSubvolumeInfo(sourcePath).valueOr:
+    return err(error)
+  let dest = getSubvolumeInfo(destPath).valueOr:
+    return err(error)
+  ok(
+    dest.readonly and dest.receivedUuid.isSome and
+      dest.receivedUuid == source.sendIdentity
+  )
+
 func parseReceivedUuid(output: string): Opt[string] =
   ## Parse Received UUID from btrfs subvolume show output
   ## Returns Opt.none if '-' or empty, Opt.some(uuid) otherwise
