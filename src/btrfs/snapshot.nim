@@ -151,7 +151,8 @@ proc detectChanges*(
 
 proc verifySnapshot*(path: string, config: YabbConfig): YabbResult[bool] =
   ## Verify snapshot integrity
-  ## Checks: directory, subvolume, readonly, required props, name, timestamp, parent
+  ## Checks: directory, subvolume, readonly, required props, name, timestamp
+  ## The parent may be gone: retention deletes parents, and a snapshot needs none
   if config.dryRun:
     debug "DRY_RUN: Would verify snapshot", path = path
     return ok(true)
@@ -205,15 +206,6 @@ proc verifySnapshot*(path: string, config: YabbConfig): YabbResult[bool] =
   let tsRes = parseSnapshotTimestamp(name)
   if tsRes.isErr:
     return err(btrfsError("Invalid snapshot timestamp: " & name))
-
-  # 7. Verify parent snapshot exists if incremental
-  let typeRes = getProperty(path, PropType)
-  if typeRes.isOk and typeRes.value == "incremental":
-    let parentRes = getProperty(path, PropParent)
-    if parentRes.isOk:
-      let parentPath = parentRes.value
-      if parentPath != "none" and not dirExists(parentPath):
-        return err(btrfsError("Parent snapshot not found: " & parentPath))
 
   debug "Snapshot verified successfully", path = path
   ok(true)

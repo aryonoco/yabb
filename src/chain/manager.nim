@@ -41,7 +41,7 @@ type ChainInfo* = object
 {.push raises: [].}
 
 # Forward declaration - defined after shouldForceFullSnapshot
-proc getChainDepth*(path: string): int
+proc getChainDepth*(path: string): Opt[int]
 
 proc getChainInfo*(snapshotDir: string): YabbResult[ChainInfo] =
   ## Get information about the snapshot chain
@@ -87,13 +87,14 @@ proc getChainInfo*(snapshotDir: string): YabbResult[ChainInfo] =
       incrementalCount: incrCount,
       totalSize: 0, # Would need to sum snapshot sizes
       chainLength: sorted.len,
-      isValid: fullCount > 0 or sorted.len == 0,
+      # Retention may have deleted the full snapshot, so its absence is no fault
+      isValid: fullCount + incrCount == sorted.len,
     )
   )
 
 proc verifyChain*(snapshotDir: string, config: YabbConfig): YabbResult[bool] =
   ## Verify the integrity of the snapshot chain
-  ## Checks that all incrementals have valid parents
+  ## Checks that all incrementals refer to a parent, which retention may have deleted
   if config.dryRun:
     debug "DRY_RUN: Would verify snapshot chain", snapshotDir = snapshotDir
     return ok(true)
@@ -104,11 +105,7 @@ proc verifyChain*(snapshotDir: string, config: YabbConfig): YabbResult[bool] =
   if chainInfo.snapshots.len == 0:
     return ok(true)
 
-  # Check that chain starts with a full snapshot
-  if chainInfo.fullSnapshotCount == 0:
-    return err(btrfsError("Chain has no full snapshot"))
-
-  # Verify each snapshot's parent exists - find first invalid
+  # Verify each snapshot's parent reference - find first invalid
   let invalidSnap = chainInfo.snapshots.findFirst(
     block:
       let meta = getSnapshotMetadata(it.path)
@@ -117,9 +114,9 @@ proc verifyChain*(snapshotDir: string, config: YabbConfig): YabbResult[bool] =
       of pvsMetadataError:
         debug "Snapshot missing metadata, skipping parent check", path = it.path
         false # Not an error - skip this one
-      of pvsNoParentRef, pvsMissingParentPath:
+      of pvsNoParentRef:
         true # Invalid snapshot
-      of pvsFullSnapshot, pvsValidParent:
+      of pvsFullSnapshot, pvsValidParent, pvsMissingParentPath:
         false # Valid snapshot
   )
   if invalidSnap.isSome:
@@ -128,9 +125,7 @@ proc verifyChain*(snapshotDir: string, config: YabbConfig): YabbResult[bool] =
     case validateParentState(meta)
     of pvsNoParentRef:
       return err(btrfsError("Incremental snapshot missing parent: " & snap.path))
-    of pvsMissingParentPath:
-      return err(btrfsError("Parent snapshot not found: " & meta.value.parent.get))
-    of pvsMetadataError, pvsFullSnapshot, pvsValidParent:
+    of pvsMetadataError, pvsFullSnapshot, pvsValidParent, pvsMissingParentPath:
       return err(btrfsError("Invalid snapshot: " & snap.path))
 
   # Validate chainPosition metadata against actual parent chain depth
@@ -141,10 +136,12 @@ proc verifyChain*(snapshotDir: string, config: YabbConfig): YabbResult[bool] =
     if meta.isOk:
       let actualDepth = getChainDepth(snap.path)
       let storedPosition = meta.value.chainPosition
-      if actualDepth != storedPosition:
+      if actualDepth.isSome and actualDepth.get != storedPosition:
         depthMismatches += 1
         warn "Chain depth mismatch detected",
-          path = snap.path, storedPosition = storedPosition, actualDepth = actualDepth
+          path = snap.path,
+          storedPosition = storedPosition,
+          actualDepth = actualDepth.get
 
   if depthMismatches > 0:
     warn "Chain has metadata inconsistencies",
@@ -175,20 +172,21 @@ proc shouldForceFullSnapshot*(
     current = chainInfo.chainLength, max = maxChainLength
   ok(false)
 
-proc getChainDepth*(path: string): int =
+proc getChainDepth*(path: string): Opt[int] =
   ## Get the depth of a snapshot in the chain (number of parents)
+  ## Returns none if an ancestor is gone or unreadable: the depth is then unknown
   ## Uses tail recursion instead of while loop for immutability
-  proc traverse(currentPath: string, depth: int): int =
+  proc traverse(currentPath: string, depth: int): Opt[int] =
     # Safety limit to prevent infinite loops
     if depth > 1000:
-      return depth
+      return Opt.some(depth)
 
     let meta = getSnapshotMetadata(currentPath)
     if meta.isErr:
-      return depth
+      return Opt.none(int)
 
     if meta.value.parent.isNone or meta.value.snapshotType == stFull:
-      return depth
+      return Opt.some(depth)
 
     traverse(meta.value.parent.get, depth + 1)
 

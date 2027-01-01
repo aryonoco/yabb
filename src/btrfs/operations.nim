@@ -154,8 +154,11 @@ proc getProperty*(path, property: string): YabbResult[string] =
   ## Get a property value from a subvolume
   ## Uses getfattr for user.* extended attributes, btrfs property for native properties
   if property.startsWith("user."):
-    # Extended attributes use getfattr
-    let res = runCommand("getfattr", ["--only-values", "-n", property, path])
+    # Extended attributes use getfattr. Without --absolute-names it warns about the
+    # leading '/' on stderr, which runCommand merges into the value
+    let res = runCommand(
+      "getfattr", ["--absolute-names", "--only-values", "-n", property, path]
+    )
     if res.isErr or res.value.exitCode != 0:
       return err(btrfsError("Failed to get xattr " & property & " from " & path))
     ok(res.value.output.strip())

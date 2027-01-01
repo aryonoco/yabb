@@ -1,6 +1,6 @@
 # YABB — Functional Specification
 
-Version 0.5.5 | Specification Date: 2026-03-22
+Version 0.5.7 | Specification Date: 2027-01-01
 
 This document is the sole specification for reimplementing YABB (Yet Another BTRFS Backup). It describes **what** the programme does and **how it should behave**, without prescribing implementation structure, module layout, or language-specific patterns. The implementing agent should make idiomatic choices for the target language.
 
@@ -132,7 +132,7 @@ An enumeration with 12 members. Each member has a fixed integer value used as th
 | InvalidVar | 5 | Configuration variable has invalid value |
 | PrereqMissing | 6 | Required tool or capability missing |
 | DirInvalid | 7 | Directory does not exist or is not on BTRFS |
-| LockHeld | 8 | Lock held by another instance (informational — see Section 16) |
+| LockHeld | 8 | Lock held by another instance, so no backup was made |
 | LockError | 9 | Lock file I/O error |
 | DeviceErrors | 10 | BTRFS device has errors |
 | Shutdown | 11 | Clean shutdown via signal |
@@ -282,7 +282,7 @@ A sum type with five variants, used for pattern matching during chain validation
 | Variant | Meaning |
 |---------|---------|
 | NoParentRef | Incremental snapshot has no parent reference in metadata |
-| MissingParentPath | Parent is referenced but the path does not exist on the filesystem |
+| MissingParentPath | Parent is referenced but was deleted, e.g. by retention (no fault) |
 | ValidParent | Parent exists and is accessible |
 | FullSnapshot | Snapshot is full — no parent needed |
 | MetadataError | Could not read the snapshot's metadata |
@@ -755,7 +755,7 @@ All metadata is stored in the `user.yabb.*` extended attribute namespace using `
 
 ### 7.3 Snapshot Verification
 
-A snapshot passes verification if all 7 checks pass, in order:
+A snapshot passes verification if all 6 checks pass, in order:
 
 1. The directory exists on the filesystem
 2. It is a valid BTRFS subvolume (`btrfs subvolume show` succeeds)
@@ -763,7 +763,8 @@ A snapshot passes verification if all 7 checks pass, in order:
 4. All 7 required extended attribute properties can be read
 5. The directory name matches the naming convention (Section 7.1)
 6. The timestamp in the name is parseable
-7. If the snapshot is incremental (type = `"incremental"`), the parent path exists on the filesystem
+
+The parent of an incremental snapshot need not exist: retention deletes parents, and BTRFS snapshots do not depend on each other.
 
 Each check uses the retry mechanism (Section 13.2). In dry-run mode, verification always succeeds.
 
@@ -834,7 +835,7 @@ All external commands executed via `runCommand()`:
   - If name starts with `"user."`: `setfattr -n <name> -v <value> <path>`
   - Otherwise: `btrfs property set <path> <name> <value>`
 - `getProperty(path, name)`:
-  - If name starts with `"user."`: `getfattr --only-values -n <name> <path>`
+  - If name starts with `"user."`: `getfattr --absolute-names --only-values -n <name> <path>` (without `--absolute-names`, a warning on stderr ends up in the value)
   - Otherwise: `btrfs property get <path> <name>` — parse output format `"name=value"`, split on `=`, return value portion
 
 **Received UUID detection:**
@@ -893,7 +894,7 @@ Load and parse the TOML configuration file (Section 5). Apply CLI flag overrides
 Verify root access, required commands, BTRFS features, `--compressed-data` support, device error pre-flight check. See Section 13.5.
 
 **Step 2 — Acquire lock:**
-Acquire an exclusive file lock on `/var/run/yabb.lock` with a 5-minute timeout. If the lock is held by another instance, **exit with code 0** (this is informational, not an error). If there is a real lock I/O error, exit with code 9.
+Acquire an exclusive file lock on `/var/run/yabb.lock` with a 5-minute timeout. If the lock is still held by another instance, exit with code 8, because no backup was made. If there is a real lock I/O error, exit with code 9.
 
 *Shutdown check*
 
@@ -938,7 +939,7 @@ This determines whether to create a full or incremental snapshot.
 2. Otherwise, find a parent snapshot candidate:
    a. Read `/var/run/yabb_last_snapshot` (the tracking file)
    b. Then try the snapshots in the snapshot directory, newest first
-3. A candidate is usable if it verifies (Section 7.3, 7 checks) and dstDir holds a read-only snapshot of the same name whose Received UUID matches it
+3. A candidate is usable if it verifies (Section 7.3) and dstDir holds a read-only snapshot of the same name whose Received UUID matches it
 4. If no candidate is usable:
    a. If neither the snapshot directory nor dstDir holds any earlier backup: **full snapshot**
    b. Otherwise: **fail**, and tell the user to use `--forceFull` if a full backup is wanted
@@ -984,7 +985,7 @@ Once the decision is made (full or incremental, with or without parent):
 
 ### 10.1 Chain Structure
 
-A snapshot chain starts with a full snapshot and is followed by zero or more incremental snapshots, each referencing its parent via the `user.yabb.parent` extended attribute.
+A snapshot chain starts with a full snapshot and is followed by zero or more incremental snapshots, each referencing its parent via the `user.yabb.parent` extended attribute. Retention may later delete any of them, including the full one; the others stay complete and usable.
 
 ### 10.2 Chain Info
 
@@ -992,21 +993,20 @@ To get chain info for a snapshot directory:
 1. List all valid snapshots (Section 7.4)
 2. Sort by timestamp ascending (oldest first)
 3. Count full vs incremental snapshots (by reading `user.yabb.type` from each)
-4. Chain is valid if `fullSnapshotCount > 0` OR there are no snapshots at all
+4. Chain is valid if the type of every snapshot could be read
 
 ### 10.3 Chain Verification
 
 To verify a chain:
-1. Must have at least one full snapshot (error otherwise)
-2. For each snapshot, determine its parent validation state (Section 3.12):
+1. For each snapshot, determine its parent validation state (Section 3.12):
    - Metadata read failure → skip (debug log)
    - Full snapshot → valid (no parent needed)
    - Valid parent (path exists) → valid
    - No parent reference (incremental with no parent) → **invalid**
-   - Missing parent path (path doesn't exist) → **invalid**
-3. If any snapshot is invalid, log the specific issue
-4. Additionally, verify chain depth consistency:
-   - For each snapshot, traverse its parent chain to calculate actual depth
+   - Missing parent path (path doesn't exist) → valid
+2. If any snapshot is invalid, log the specific issue
+3. Additionally, verify chain depth consistency:
+   - For each snapshot, traverse its parent chain to calculate actual depth; skip it if the depth is unknown
    - Compare to the stored `user.yabb.chain.pos` value
    - Log warnings for mismatches but do not fail
 
@@ -1014,7 +1014,7 @@ To verify a chain:
 
 To calculate the depth of a snapshot:
 1. Start at the snapshot with depth 0
-2. Read its metadata
+2. Read its metadata. If that fails (e.g. an ancestor was deleted), the depth is unknown
 3. If it's a full snapshot or has no parent: return current depth
 4. Otherwise: recurse to the parent, incrementing depth
 5. Safety limit: stop at depth 1000
@@ -1034,10 +1034,9 @@ For each snapshot in the directory, check (in this order — stop at first issue
 1. **Is it a valid BTRFS subvolume?** (`btrfs subvolume show`) — if not: `InvalidSubvolume`
 2. **Is it read-only?** — if not: `NotReadonly` (indicates interrupted creation)
 3. **Does it have all 7 required metadata properties?** — if not: `MissingMetadata`
-4. **If incremental, does the parent reference exist?**
+4. **If incremental, does it refer to a parent?**
    - No parent defined: `MissingParent`
-   - Parent path doesn't exist: `MissingParent`
-   - Full snapshot or valid parent: no issue
+   - Full snapshot, or a parent which may have been deleted: no issue
 
 Return the list of all diagnostics across all snapshots.
 
@@ -1047,8 +1046,7 @@ Return the list of all diagnostics across all snapshots.
 Find the most recent full snapshot. If none, find the most recent snapshot with a recoverable parent chain (an ancestor that is a full snapshot exists).
 
 **Step 2 — Rebuild from full snapshot (if found):**
-- Keep the full snapshot and all snapshots newer than it
-- Delete all snapshots older than the full snapshot
+- Keep all snapshots with metadata, also those older than the full snapshot
 - Delete all snapshots without metadata
 
 **Step 3 — Clean up incomplete snapshots:**
@@ -1163,7 +1161,7 @@ Parse each output line. If any line contains `"errors"` (case-insensitive) and t
 3. Remove the lock file from the filesystem
 
 **Two distinct error conditions:**
-- **Lock held** (exit code 8): another YABB instance is running. The `run` command treats this as informational and exits with code **0** (not 8).
+- **Lock held** (exit code 8): another YABB instance is running, and `run` made no backup.
 - **Lock I/O error** (exit code 9): permission denied, filesystem error, etc. This is a real error.
 
 ### 13.2 Retry with Exponential Backoff
@@ -1462,7 +1460,7 @@ When systemd journal integration is available (detected at startup), the program
 ### Special Cases
 
 - **Exit code 1 (NoChanges):** Returned by `run` when `btrfs send` detects no changes between the parent and current snapshots. This is success — no snapshot is created, and the process exits cleanly.
-- **Exit code 8 (LockHeld):** The internal error code is 8, but the `run` command maps this to **process exit code 0** because another instance running is an informational condition, not a failure.
+- **Exit code 8 (LockHeld):** Returned by `run` if another instance still holds the lock after 5 minutes. No backup was made, so this is a failure.
 - **Exit code 11 (Shutdown):** Returned when a signal (SIGTERM, SIGINT, etc.) is received during operation. The programme cleans up (releases lock, removes temp files) before exiting.
 
 ---

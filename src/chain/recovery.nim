@@ -83,7 +83,7 @@ proc diagnoseSnapshot(snap: Snapshot): seq[ChainDiagnostic] =
         )
       ]
 
-  # Check parent exists for incremental snapshots using pattern matching
+  # Check incremental snapshots refer to a parent, which retention may have deleted
   case validateParentState(meta)
   of pvsNoParentRef:
     return
@@ -94,16 +94,7 @@ proc diagnoseSnapshot(snap: Snapshot): seq[ChainDiagnostic] =
           details: "Incremental snapshot has no parent defined",
         )
       ]
-  of pvsMissingParentPath:
-    return
-      @[
-        ChainDiagnostic(
-          path: snap.path,
-          issue: ciMissingParent,
-          details: "Parent snapshot not found: " & meta.value.parent.get,
-        )
-      ]
-  of pvsFullSnapshot, pvsValidParent, pvsMetadataError:
+  of pvsFullSnapshot, pvsValidParent, pvsMissingParentPath, pvsMetadataError:
     discard # No issues for these states
 
   @[] # No issues found
@@ -215,8 +206,8 @@ proc findRecoveryPoint*(snapshotDir: string): YabbResult[Opt[string]] =
 proc rebuildChainFromFull*(
     snapshotDir: string, fullSnapshotPath: string, config: YabbConfig
 ): YabbResult[void] =
-  ## Rebuild chain starting from a full snapshot
-  ## Deletes orphaned incrementals that can't be recovered
+  ## Rebuild chain around a full snapshot: deletes snapshots without metadata
+  ## Older ones are kept, as btrfs snapshots don't depend on each other
   if config.dryRun:
     debug "DRY_RUN: Would rebuild chain from full snapshot",
       snapshotDir = snapshotDir, fullSnapshot = fullSnapshotPath
@@ -242,13 +233,6 @@ proc rebuildChainFromFull*(
         let snapMeta = getSnapshotMetadata(b.path)
         if snapMeta.isErr:
           # Delete snapshots without metadata
-          let delRes = deleteSubvolume(b.path, config.dryRun)
-          if delRes.isOk:
-            (a[0], a[1] + 1)
-          else:
-            a
-        elif snapMeta.value.timestamp < meta.value.timestamp:
-          # Older than full snapshot - delete
           let delRes = deleteSubvolume(b.path, config.dryRun)
           if delRes.isOk:
             (a[0], a[1] + 1)
@@ -368,7 +352,7 @@ proc recoverChain*(
   ##
   ## Recovery steps:
   ## 1. Find the best recovery point (most recent full or valid incremental)
-  ## 2. If a full snapshot exists, rebuild chain from it (remove orphaned incrementals)
+  ## 2. If a full snapshot exists, rebuild chain from it (remove those without metadata)
   ## 3. Delete incomplete snapshots (not readonly, invalid subvolumes)
   ## 4. Repair chain metadata on remaining valid snapshots
 

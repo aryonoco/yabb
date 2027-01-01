@@ -163,7 +163,7 @@ Check status: `systemctl list-timers yabb*`
 | 4-5 | Config errors |
 | 6 | Missing prerequisite |
 | 7 | Invalid directory |
-| 8 | Lock held (another instance running) |
+| 8 | Lock held (another instance running), no backup made |
 | 9 | Lock error |
 | 10 | BTRFS device errors |
 | 11 | Killed by signal |

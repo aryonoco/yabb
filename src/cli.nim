@@ -250,11 +250,7 @@ proc run*(
   # Step 2: Acquire lock
   advanceProgress(2)
   let fileLock = acquireLock(LockFile, LockTimeout).valueOr:
-    if error.code == ecLockHeld:
-      # Another instance running - informational, not an error
-      info "Another instance is running"
-      return ecSuccess.ord
-    # Real lock error (permission denied, I/O failure, etc.)
+    # Another instance still running (ecLockHeld) is a failure too: no backup was made
     error "Failed to acquire lock", msg = error.msg
     logSummary(error.code.ord, baseStats.withError())
     return error.code.ord

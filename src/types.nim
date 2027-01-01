@@ -62,7 +62,7 @@ type
     ecInvalidVar = 5
     ecPrereqMissing = 6
     ecDirInvalid = 7
-    ecLockHeld = 8 # Lock held by another instance (not an error, exit 0 in CLI)
+    ecLockHeld = 8 # Lock held by another instance, so no backup was made
     ecLockError = 9 # Lock file I/O error (permission denied, etc.)
     ecDeviceErrors = 10 # BTRFS device has errors
     ecShutdown = 11 # Clean shutdown via signal (SIGTERM, SIGINT, etc.)
@@ -162,7 +162,7 @@ type
     ## Represents the validation state of a snapshot's parent reference.
     ## Used with fusion/matching for exhaustive pattern matching.
     pvsNoParentRef ## Incremental has no parent defined
-    pvsMissingParentPath ## Parent defined but path doesn't exist
+    pvsMissingParentPath ## Parent defined but deleted, e.g. by retention (no fault)
     pvsValidParent ## Parent exists and is accessible
     pvsFullSnapshot ## Full snapshot, no parent needed
     pvsMetadataError ## Could not read metadata

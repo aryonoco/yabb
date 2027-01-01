@@ -21,5 +21,6 @@ import test_btrfs
 import test_shutdown
 import test_destination
 import test_process
+import test_chain
 
 echo "Running YABB test suite..."
