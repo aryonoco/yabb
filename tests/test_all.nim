@@ -8,7 +8,7 @@
 
 ## YABB Test Suite
 ## Main test entry point for testament
-## Run with: nimble test or testament all
+## Run with: nimble test
 
 import unittest
 

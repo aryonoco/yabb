@@ -13,6 +13,10 @@ on:
     branches: ["**"]
   pull_request:
     branches: [main]
+  workflow_call: # the release workflow runs these checks before publishing
+
+permissions:
+  contents: read
 
 jobs:
   reuse:
@@ -20,7 +24,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: REUSE Compliance Check
         uses: fsfe/reuse-action@v6
@@ -31,7 +35,7 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Load versions from versions.env
         run: |
@@ -49,7 +53,7 @@ jobs:
           fi
 
       - name: Cache Nim + Zig toolchain
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         id: toolchain-cache
         with:
           path: |
@@ -57,7 +61,7 @@ jobs:
             ~/zig
             ~/.nimble/bin
             ~/.nimble/pkgs2
-          key: toolchain-${{ runner.os }}-nim${{ env.NIM_VERSION }}-zig${{ env.ZIG_VERSION }}-${{ env.NPH_VERSION }}-${{ hashFiles('*.nimble') }}
+          key: toolchain-${{ runner.os }}-nim${{ env.NIM_VERSION }}-zig${{ env.ZIG_VERSION }}-${{ env.NPH_VERSION }}-${{ hashFiles('nimble.lock') }}
           restore-keys: |
             toolchain-${{ runner.os }}-nim${{ env.NIM_VERSION }}-zig${{ env.ZIG_VERSION }}-
 
@@ -103,7 +107,7 @@ jobs:
           zig version
 
       - name: Install just
-        uses: extractions/setup-just@v2
+        uses: extractions/setup-just@v4
 
       - name: Install shfmt and shellcheck
         run: |

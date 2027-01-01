@@ -10,9 +10,10 @@
 # Note: armhf requires NEON (Zig's musl is compiled with NEON optimisations)
 #
 # Workflow structure:
-# 1. setup-nim: Build Nim once and upload as artifact (prevents download race)
-# 2. build: 8 parallel jobs download Nim artifact + their toolchain
-# 3. release: Collect all binaries and publish
+# 1. check: The full CI workflow; setup-nim also checks the tag against yabb.nimble
+# 2. setup-nim: Build Nim once and upload as artifact (prevents download race)
+# 3. build: Parallel jobs download Nim artifact + their toolchain
+# 4. release: Collect all binaries and publish, only if everything above passed
 #
 # Archives use zstd compression (level 19) for best size
 # =============================================================================
@@ -25,9 +26,13 @@ on:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  check:
+    name: CI
+    uses: ./.github/workflows/ci.yml
+
   # ==========================================================================
   # Setup Nim - Build once, share with all build jobs
   # This prevents 8 jobs from racing to download from nim-lang.org
@@ -37,7 +42,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+
+      - name: Check that the tag matches the version in yabb.nimble
+        run: |
+          VERSION=$(sed -n 's/^version = "\(.*\)"$/\1/p' yabb.nimble)
+          if [ "v${VERSION}" != "${GITHUB_REF_NAME}" ]; then
+            echo "ERROR: tag ${GITHUB_REF_NAME}, but yabb.nimble says ${VERSION}"
+            exit 1
+          fi
 
       - name: Load versions from versions.env
         run: |
@@ -51,7 +64,7 @@ jobs:
           fi
 
       - name: Cache Nim
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         id: nim-cache
         with:
           path: ~/nim-${{ env.NIM_VERSION }}
@@ -81,7 +94,7 @@ jobs:
           ls -lh nim-${{ env.NIM_VERSION }}.tar
 
       - name: Upload Nim as artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: nim-${{ env.NIM_VERSION }}
           path: ~/nim-${{ env.NIM_VERSION }}.tar
@@ -163,7 +176,7 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Load versions from versions.env
         run: |
@@ -180,7 +193,7 @@ jobs:
           fi
 
       - name: Download Nim artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: nim-${{ env.NIM_VERSION }}
           path: /home/runner
@@ -193,7 +206,7 @@ jobs:
           echo "Nim ${{ env.NIM_VERSION }} ready"
 
       - name: Cache toolchain
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         id: toolchain-cache
         with:
           path: |
@@ -408,12 +421,16 @@ jobs:
           echo "=== bin/yabb (${{ matrix.arch }}) ==="
           file bin/yabb
           ls -lh bin/yabb
-          if ldd bin/yabb 2>&1 | grep -qE "not a dynamic executable|statically linked"; then
-            echo "OK: Statically linked"
-          else
-            echo "WARNING: May be dynamically linked"
-            ldd bin/yabb || true
+          if ! file bin/yabb | grep -qE "statically linked|static-pie linked"; then
+            echo "ERROR: Not statically linked"
+            exit 1
           fi
+
+      - name: Run binary
+        if: matrix.arch == 'amd64'
+        run: |
+          bin/yabb --version
+          bin/yabb --version | grep -qF "${GITHUB_REF_NAME#v}"
 
       - name: Prepare release archive
         run: |
@@ -461,7 +478,7 @@ jobs:
           echo "ARCHIVE_NAME=${ARCHIVE_NAME}" >> $GITHUB_ENV
 
       - name: Upload build artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ env.ARCHIVE_NAME }}
           path: ${{ env.ARCHIVE_NAME }}.tar.zst
@@ -472,12 +489,14 @@ jobs:
   # ==========================================================================
   release:
     name: Create Release
-    needs: build
+    needs: [check, build]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
 
     steps:
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: artifacts
           pattern: yabb-*
@@ -491,7 +510,7 @@ jobs:
           cat SHA256SUMS
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: |
             artifacts/*.tar.zst

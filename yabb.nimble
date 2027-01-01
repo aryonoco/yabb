@@ -89,7 +89,7 @@ requires "uuids == 0.1.12"
 # Tasks
 
 task test, "Run tests":
-  exec "testament all"
+  exec "testament pattern tests/test_all.nim"
 
 task clean, "Clean build artifacts":
   exec "rm -rf bin/yabb bin/yabb-* nimcache/"

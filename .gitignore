@@ -267,6 +267,8 @@ test-results/
 test-output/
 *.test
 testresults.html
+testresults/
+tests/test_all
 
 # Testament artifacts (Nim test runner)
 outputGotten.txt
